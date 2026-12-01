@@ -15,6 +15,7 @@ from arknights_mower.tests.automatic_rescue_tests import solver as solver
 from arknights_mower.tests.mass_mood_recovery_tests import COVERS, NOW, PRIMARY
 from arknights_mower.utils import config
 from arknights_mower.utils.emergency_recovery import NativeProjection
+from arknights_mower.utils.operators import Operator
 from arknights_mower.utils.scheduler_task import SchedulerTask, TaskTypes
 
 
@@ -213,3 +214,47 @@ def test_existing_episode_refreshes_only_missing_unchanged_slot_replacements(
     assert state["worker_replacements"][room][0] == expected
     assert solver.emergency_state is state
     assert task in solver.tasks and task.time == NOW
+
+
+def test_rescue_workers_can_rotate_back_after_measured_recovery(solver):
+    state = make_episode(solver)
+    config.conf.automatic_rescue_on_exhaustion = True
+    data = solver.op_data
+    room = next(iter(state["rescue_plan"]))
+    previous = data.operators[state["rescue_plan"][room][0]]
+    for op in data.operators.values():
+        if op.current_room == room:
+            op._current_room, op.current_index = "", -1
+    previous._current_room, previous.current_index = room, 0
+    previous.mood = 0
+    candidate = Operator("调香师", "", mood=24, time_stamp=NOW)
+    data.operators[candidate.name] = candidate
+    state["worker_replacements"] = {
+        room: [[candidate.name]] + [[] for _ in state["rescue_plan"][room][1:]]
+    }
+    assert solver._emergency_replace_low_workers()
+    assert state["rescue_plan"][room][0] == candidate.name
+    assert state["worker_replacements"][room][0] == [previous.name]
+    # 实际换人及恢复读回后，才允许原驻员重新接替。
+    previous._current_room, previous.current_index, previous.mood = "", -1, 24
+    candidate._current_room, candidate.current_index, candidate.mood = room, 0, 0
+    assert solver._emergency_replace_low_workers()
+    assert state["rescue_plan"][room][0] == previous.name
+    assert state["worker_replacements"][room][0] == [candidate.name]
+
+
+def test_restart_restores_original_candidate_for_already_rotated_slot(solver):
+    state = make_episode(solver)
+    config.conf.automatic_rescue_on_exhaustion = True
+    room = next(iter(state["rescue_plan"]))
+    original = state["rescue_plan"][room][0]
+    getattr(config.rescue_plan.plan1, room).plans[0].replacement = ["调香师"]
+    state["rescue_plan"][room][0] = "调香师"
+    state["worker_groups"] = {room: [""] * len(state["rescue_plan"][room])}
+    state["worker_replacements"] = {
+        room: [["调香师"]] + [[] for _ in state["rescue_plan"][room][1:]]
+    }
+    solver._emergency_refresh_missing_replacements()
+    assert state["worker_replacements"][room][0] == [original]
+    solver._emergency_refresh_missing_replacements()
+    assert state["worker_replacements"][room][0] == [original]

@@ -487,6 +487,15 @@ class EmergencyRecoveryMixin:
             for index, name in enumerate(row):
                 candidates = resolved["worker_replacements"][room][index]
                 if (
+                    name in candidates
+                    and name != configured[index]
+                    and groups[index] == new_groups[index]
+                    and configured[index] not in old[index]
+                ):
+                    old[index] = [n for n in old[index] if n != name]
+                    old[index].append(configured[index])
+                    changed.append(name)
+                if (
                     not old[index]
                     and candidates
                     and name == configured[index]
@@ -798,6 +807,11 @@ class EmergencyRecoveryMixin:
             else:
                 standby.add(previous)
             standby.discard(name)
+            if config.conf.automatic_rescue_on_exhaustion:
+                candidates = state["worker_replacements"][room][index]
+                state["worker_replacements"][room][index] = list(
+                    dict.fromkeys([n for n in candidates if n != name] + [previous])
+                )
             state["rescue_plan"][room][index] = name
         state["standby_workers"] = sorted(standby)
         state["staffing_complete"] = False
