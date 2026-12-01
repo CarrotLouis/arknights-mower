@@ -2971,7 +2971,7 @@ class Operators:
         return False
 
     def replacement_exhausted(self, name, now=None, *, operator=None):
-        """按有效排班判断替班心情；唯一普通替班与零心情工作不被下限拦截。"""
+        """下限保护启用时唯一工作替班也检查心情；显式零心情名单仍豁免。"""
         if self.config.is_workaholic(name):
             return False
         if operator is not None:
@@ -2989,7 +2989,12 @@ class Operators:
                 for cover in replacements
                 if cover != "Free" and cover not in TRADE_ORDER_AGENTS
             }
-            if ordinary == {name}:
+            if (
+                ordinary == {name}
+                and not (
+                    self.runtime_conf or config.conf
+                ).automatic_rescue_on_exhaustion
+            ):
                 return False
         from arknights_mower.utils.dorm_candidates import dorm_candidate_mood
 

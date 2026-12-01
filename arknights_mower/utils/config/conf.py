@@ -897,6 +897,8 @@ class RIICPart(ConfModel):
     "菲亚阈值"
     automatic_rescue_enable: bool = False
     "初始化确认原生轮休无法周转时，使用用户救急主表"
+    automatic_rescue_on_exhaustion: bool = False
+    "主班到达心情下限且无法立即轮休时进入救急；唯一替班仍须满足心情要求"
 
     rescue_threshold: float = 0.75
     "急救阈值"

@@ -438,6 +438,7 @@ class EmergencyRecoveryMixin:
             return
         self.defer_backup_plan_until_mood_read = False
         if self._emergency_active():
+            self._emergency_refresh_missing_replacements()
             self.emergency_state.pop("pending_read_rooms", None)
             self.emergency_state.pop("read_collection_pending", None)
             if self.emergency_state["phase"] != "returning":
@@ -459,8 +460,73 @@ class EmergencyRecoveryMixin:
         self._reconcile_initial_staffing()
         self._emergency_save()
 
-    def _emergency_admit(self):
-        """用初始化观测预演普通轮休，在普通驻员纠错前完成救急判断。"""
+    def _emergency_refresh_missing_replacements(self):
+        """重启实读后补入未变更救急岗位的缺失替班，保留批次及任务进度。"""
+        state = self.emergency_state
+        if (
+            not config.conf.automatic_rescue_on_exhaustion
+            or state["phase"] == "returning"
+        ):
+            return
+        try:
+            resolved = effective_rescue_plan(self.op_data, config.rescue_plan)
+        except (ValueError, TypeError) as exc:
+            logger.warning("当前救急表无法补入替班，保留已有批次：%s", exc)
+            return
+        replacements = state.setdefault("worker_replacements", {})
+        changed = []
+        for room, row in state["rescue_plan"].items():
+            configured = resolved["rescue_plan"].get(room, [])
+            groups = state.get("worker_groups", {}).get(room, [])
+            new_groups = resolved["worker_groups"].get(room, [])
+            if room == "train" or len(configured) != len(row):
+                continue
+            old = replacements.setdefault(room, [[] for _ in row])
+            if len(old) != len(row) or len(groups) != len(row):
+                continue
+            for index, name in enumerate(row):
+                candidates = resolved["worker_replacements"][room][index]
+                if (
+                    not old[index]
+                    and candidates
+                    and name == configured[index]
+                    and groups[index] == new_groups[index]
+                ):
+                    old[index] = list(candidates)
+                    changed.append(name)
+        if changed:
+            logger.info("已有救急批次补入缺失替班：%s", "、".join(changed))
+            self._emergency_save()
+
+    def _emergency_exhausted_primaries(self, data, now):
+        """仅已知心情的普通工作主班参与下限保护，零心情工作名单仍豁免。"""
+        return [
+            name
+            for name in primary_names(data)
+            if (op := data.operators[name]).is_working()
+            and op.current_room not in ("factory", "train")
+            and not op.workaholic
+            and has_resting_mood(op)
+            and not op.mood_is_prediction
+            and (mood := dorm_candidate_mood(data, name, now)) is not None
+            and mood <= op.lower_limit
+        ]
+
+    def _emergency_check_exhaustion(self):
+        """复用正常规划事件检查下限，不增加周期任务或打断已开始的换人。"""
+        if (
+            not config.conf.automatic_rescue_enable
+            or not config.conf.automatic_rescue_on_exhaustion
+            or self._emergency_active()
+            or self._initial_mood_read_pending()
+            or not self._emergency_exhausted_primaries(self.op_data, datetime.now())
+        ):
+            return False
+        self._emergency_admit(urgent_only=True)
+        return self._emergency_active()
+
+    def _emergency_admit(self, *, urgent_only=False):
+        """初始化检查多组竞争；启用下限保护时也检查运行中的单组阻塞。"""
         if not config.conf.automatic_rescue_enable:
             return
         if any(
@@ -488,6 +554,13 @@ class EmergencyRecoveryMixin:
         if estimated:
             logger.info("自动救急准入使用卡牌心情预估：%s", "、".join(estimated))
         names = primary_names(data)
+        urgent = (
+            self._emergency_exhausted_primaries(data, now)
+            if config.conf.automatic_rescue_on_exhaustion
+            else []
+        )
+        if urgent_only and not urgent:
+            return
         required = []
         low_groups = set()
         for name in names:
@@ -503,7 +576,9 @@ class EmergencyRecoveryMixin:
             if op.mood < data.rescue_mood_threshold(op):
                 low_groups.add(("group", op.group) if op.group else ("operator", name))
                 required.append(name)
-        if not required or len(low_groups) < 2:
+        if urgent:
+            required = urgent
+        elif not required or len(low_groups) < 2:
             return
         # 已在宿舍不代表正常排班能接回：清缓存后实际岗位可能仍是救急驻员。
         normal_handoff = None
@@ -535,7 +610,9 @@ class EmergencyRecoveryMixin:
                     projection = NativeProjection(None, True, "normal_handoff_blocked")
         else:
             projection = native_opportunity(trial, required, now, current_only=True)
-        if projection.opportunity is not None:
+        if projection.opportunity is not None and (
+            not urgent or projection.opportunity <= now
+        ):
             if normal_handoff:
                 self.tasks[:] = [
                     task
@@ -559,7 +636,7 @@ class EmergencyRecoveryMixin:
             else:
                 logger.info("当前原生轮休可执行，不启动自动救急")
             return
-        if not projection.complete:
+        if not projection.complete and not urgent:
             logger.info("原生轮休检查未完成，不启动自动救急：%s", projection.reason)
             return
         try:
@@ -577,7 +654,11 @@ class EmergencyRecoveryMixin:
             )
         names = [name for name in names if name not in shared]
         logger.info(
-            "多组主班心情低于救急线且当前原生轮休无法安排，启动自动救急：%s",
+            (
+                "主班已到心情下限且无法确认立即轮休，启动自动救急：%s"
+                if urgent
+                else "多组主班心情低于救急线且当前原生轮休无法安排，启动自动救急：%s"
+            ),
             "、".join(f"[[operator:{name}]]" for name in required),
             extra={"log_agents": list(required)},
         )
@@ -1633,6 +1714,29 @@ class EmergencyRecoveryMixin:
         if state["phase"] == "returning":
             return False
         pending = state.get("staffing_plan", {})
+        if (
+            config.conf.automatic_rescue_on_exhaustion
+            and not pending
+            and state.get("takeover_complete")
+            and state.get("staffing_complete")
+        ):
+            # 未完成交接退回恢复阶段后，已被叫回工作的主班必须再次由救急驻员接替。
+            # 保留仍在执行或失败待续的任务，由原有预约和派发规则处理冲突。
+            rooms = {
+                op.current_room
+                for name in state["targets"]
+                if (op := self.op_data.operators.get(name)) is not None
+                and op.is_working()
+                and op.current_room in state["rescue_plan"]
+                and op.current_room not in ("factory", "train")
+                and name not in state["rescue_plan"][op.current_room]
+            }
+            if rooms:
+                pending = state["staffing_plan"] = {
+                    room: list(state["rescue_plan"][room]) for room in sorted(rooms)
+                }
+                state["staffing_complete"] = False
+                state["phase"] = "staffing"
         if not pending:
             return False
         self._suppress_train_arrangement(pending)

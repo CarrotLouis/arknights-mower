@@ -8402,6 +8402,8 @@ class BaseSchedulerSolver(
             return True
         if self._initial_mood_read_pending():
             return False
+        if self._emergency_check_exhaustion():
+            return True
         if not self._plan_primary_recovery(scan_moods=scan_moods):
             return False
         self._plan_preferred_replacements()
