@@ -10849,6 +10849,27 @@ class BaseSchedulerSolver(
         }
 
     def _prepare_group_shift(self, task, *, remember_targets=False):
+        """副表指定的换班岗位按目标排班复核，实际生效仍等前置操作完成。"""
+        conditions = getattr(task, "backup_shift_conditions", None)
+        solver = self
+        if (
+            getattr(task, "backup_explicit_slots", ())
+            and conditions is not None
+            and conditions != self.op_data.plan_condition
+            and not getattr(task, "backup_shift_active", False)
+        ):
+            # 同一替班在新旧岗位可能属于不同绑组。只切换排班，不预先换人。
+            solver = copy.copy(self)
+            solver.op_data = self.op_data.project_arrangements([])
+            if error := solver.op_data.swap_plan(
+                conditions,
+                refresh=True,
+                backup_group=getattr(task, "backup_group", None),
+            ):
+                raise ValueError(f"换班前副表推演失败：{error}")
+        solver._prepare_group_targets(task, remember_targets=remember_targets)
+
+    def _prepare_group_targets(self, task, *, remember_targets):
         """Complete group targets and admit only independent unconfirmed shifts."""
         self._prepare_fia_return(task)
         self._prepare_group_shift_execution_targets(task)

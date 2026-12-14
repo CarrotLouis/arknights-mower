@@ -45,6 +45,67 @@ def backup(solver, room="contact", replacements=("砾",), column=0):
     return solver.op_data.backup_plans[-1]
 
 
+@pytest.mark.parametrize("retained", [False, True])
+def test_pending_backup_uses_destination_groups_before_activation(solver, retained):
+    data = solver.op_data
+    # 陈在主表替甲组，在副表同一位置替乙组。甲乙同时下班没有共同替班。
+    bp = backup(solver, "meeting", ["陈"])
+    bp.plan["meeting"] = [Room(B, "乙", ["陈"]), Room(A, "甲", ["初雪"])]
+    bp.task = {"meeting": ["陈", A]}
+    task = SchedulerTask(
+        task_type=TaskTypes.SHIFT_OFF,
+        task_plan={"meeting": ["陈", A], "contact": ["黑角"]},
+    )
+    task.group_shift_transitions = {"乙": True}
+    task.backup_shift_conditions = [True]
+    task.backup_explicit_slots = {("meeting", 0), ("meeting", 1)}
+    task.execution_retained = retained
+    solver.task = task
+    before = dict(data.group_shift_state)
+    if retained:
+        task.group_shift_waiting = set()
+        solver.waiting_group_shifts = [task]
+        solver._resume_waiting_group_shifts()
+        assert solver.waiting_group_shifts == []
+        assert solver.tasks == [task]
+    else:
+        solver.tasks = [task]
+        solver._prepare_group_shift(task)
+    assert task.group_shift_transitions == {"甲": False, "乙": True}
+    assert task.plan["meeting"] == ["陈", A]
+    assert task.plan["contact"] == ["黑角"]
+    assert data.plan_condition == [False]
+    assert data.plan["meeting"][0].agent == A
+    assert data.group_shift_state == before
+    assert data.operators[A].current_index == 0
+    solver._activate_shift_backup(task)
+    solver._prepare_group_shift(task, remember_targets=True)
+    assert task.group_shift_transitions == {"甲": False, "乙": True}
+    assert task.group_shift_expected["meeting", 1] == A
+
+
+def test_pending_backup_keeps_conflicting_shared_replacements_suspended(solver):
+    bp = backup(solver, "meeting", ["陈"])
+    bp.plan["meeting"] = [Room(B, "乙", ["陈"]), Room(A, "甲", ["初雪"])]
+    task = SchedulerTask(
+        task_type=TaskTypes.SHIFT_OFF,
+        task_plan={"meeting": ["陈", "初雪"], "contact": ["黑角"]},
+    )
+    task.backup_shift_conditions = [True]
+    task.backup_explicit_slots = {("meeting", 0), ("meeting", 1)}
+    task.group_shift_waiting = set()
+    task.execution_retained = True
+    original = deepcopy(task.plan)
+    scheduled = task.time
+    solver.waiting_group_shifts = [task]
+    for _ in range(2):
+        solver._resume_waiting_group_shifts()
+        assert solver.waiting_group_shifts == [task]
+        assert solver.tasks == []
+        assert task.plan == original and task.time == scheduled
+        assert solver.op_data.plan_condition == [False]
+
+
 def recovery(solver):
     return {
         bed.name: (bed.position, bed.time)
