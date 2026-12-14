@@ -40,21 +40,31 @@ def window(replay, monkeypatch):
     return solver, clock, task
 
 
-@pytest.mark.parametrize("remaining", [0, -1, 660, 900, 7155.5])
-def test_pre_swap_miss_retires_stale_order_and_plans_next_order(window, remaining):
+@pytest.mark.parametrize("remaining", [0, -1, 660, 900, 1629, 3026, 7155.5])
+@pytest.mark.parametrize("ready", [True, False])
+def test_pre_swap_outside_window_replans_once(window, remaining, ready):
     solver, clock, order = window
+    solver.find.side_effect = lambda name, *a, **k: (
+        None
+        if name == "bill_accelerate" or (name == "order_ready" and not ready)
+        else True
+    )
     solver.get_order_remaining_time.return_value = remaining
     original_time = order.time
 
     solver.infra_main()
 
-    base.send_message.assert_called_once_with(
-        "检测到漏单：B101。",
-        subject="贸易站漏单提醒",
-        level="WARNING",
-        archive_screenshots=True,
-        screenshot_source=solver.device,
-    )
+    if remaining > 0 and not ready:
+        solver.find.assert_any_call("order_ready", scope=((450, 675), (600, 750)))
+        base.send_message.assert_not_called()
+    else:
+        base.send_message.assert_called_once_with(
+            "检测到漏单：B101。",
+            subject="贸易站漏单提醒",
+            level="WARNING",
+            archive_screenshots=True,
+            screenshot_source=solver.device,
+        )
     assert order not in solver.tasks
     assert order.time == original_time
     assert solver.op_data.operators["鸿雪"].time_stamp is None

@@ -883,12 +883,22 @@ _COLLECTIBLE_START_KEYS = (
 )
 
 
-class RunOrderMissed(Exception):
-    """本次跑单已错过倒计时窗口，交回调度重新读单规划。"""
+_ORDER_READY_SCOPE = ((450, 675), (600, 750))
+
+
+class RunOrderRefreshRequired(Exception):
+    """结束本次插拔，交回调度重新读取目标贸易站订单。"""
+
+    def __init__(self, room, message):
+        super().__init__(message)
+        self.room = room
+
+
+class RunOrderMissed(RunOrderRefreshRequired):
+    """本次跑单已错过倒计时窗口。"""
 
     def __init__(self, room):
-        super().__init__("检测到漏单！")
-        self.room = room
+        super().__init__(room, "检测到漏单！")
 
 
 CLUE_RECEIPT_SCENES = frozenset(
@@ -5186,8 +5196,7 @@ class BaseSchedulerSolver(
                     and self.tasks[0].type in [TaskTypes.SHIFT_ON]
                 ):
                     self.backup_plan_solver()
-            except RunOrderMissed as e:
-                # 漏单结束本次插拔；新订单使用正常读单流程，不保留失效时间。
+            except RunOrderRefreshRequired as e:
                 self.tasks[:] = [task for task in self.tasks if task is not self.task]
                 self._queue_order_refresh(e.room)
                 self.skip()
@@ -24073,19 +24082,12 @@ class BaseSchedulerSolver(
                         )
                     ):
                         remaining_time = self.get_order_remaining_time()
-                        if (
-                            0
-                            < remaining_time
-                            < run_order_entry_seconds(self.task, config.conf) + 600
-                        ):
+                        entry_seconds = run_order_entry_seconds(self.task, config.conf)
+                        if 0 < remaining_time < entry_seconds + 600:
                             calibrated = (
                                 datetime.now()
                                 + timedelta(seconds=remaining_time)
-                                - timedelta(
-                                    seconds=run_order_entry_seconds(
-                                        self.task, config.conf
-                                    )
-                                )
+                                - timedelta(seconds=entry_seconds)
                             )
                             if self.task.retains_execution:
                                 self.task.run_order_calibrated_time = calibrated
@@ -24094,6 +24096,18 @@ class BaseSchedulerSolver(
                             logger.info(f"订单倒计时 {remaining_time}秒")
                             self._reach_run_order_trade_page(room, order_list=False)
                             self.turn_on_room_detail(room)
+                        elif (
+                            remaining_time >= entry_seconds + 600
+                            and self.find("order_ready", scope=_ORDER_READY_SCOPE)
+                            is None
+                        ):
+                            logger.info(
+                                "%s 订单倒计时 %s 秒，尚未进入跑单窗口，未发现可收取订单，重新读单",
+                                room,
+                                remaining_time,
+                            )
+                            self.reset_room_time(room)
+                            raise RunOrderRefreshRequired(room, "尚未进入跑单窗口")
                         else:
                             self._report_missed_order(room, remaining_time)
                             raise RunOrderMissed(room)
@@ -24279,7 +24293,7 @@ class BaseSchedulerSolver(
                 RoomArrangementDeferred,
                 MoodArrangementChanged,
                 ProductSwitchDeferred,
-                RunOrderMissed,
+                RunOrderRefreshRequired,
                 RunOrderConfirmationUnresolved,
                 WorkshopSelectionBlocked,
             ):
@@ -24553,7 +24567,7 @@ class BaseSchedulerSolver(
             else {}
         )
         wait = 0
-        order_scope = ((450, 675), (600, 750))
+        order_scope = _ORDER_READY_SCOPE
         refresh_available = verify
         # 等待订单完成
         while self.find("order_ready", scope=order_scope) is None:
