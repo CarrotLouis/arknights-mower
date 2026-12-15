@@ -509,6 +509,38 @@ def test_single_collection_click_waits_for_network_to_confirm_result(trade):
     assert state.now == 9.5
 
 
+@pytest.mark.parametrize("settles", [True, False])
+def test_order_collection_rechecks_unstable_ready_before_saving(trade, settles):
+    solver, state = trade
+    state.scene = Scene.ORDER_LIST
+    solver.recog.gray = Mock(shape=(1080, 1920))
+    solver.digit_reader = Mock()
+    solver.digit_reader.get_time.return_value = "00:00:01"
+    find = solver.find
+    calls = 0
+
+    def unstable(name, **kwargs):
+        nonlocal calls
+        if name == "order_ready" and not state.ready:
+            calls += 1
+            if calls % 2 and not solver.tap.called:
+                return (500, 700)
+            return None
+        return find(name, **kwargs)
+
+    def tap(pos, *, interval):
+        assert state.ready and pos == (480, 270)
+        state.ready = False
+
+    solver.find = unstable
+    solver.tap = Mock(side_effect=tap)
+    solver.recog.update.side_effect = lambda: setattr(state, "ready", settles)
+    assert solver.accept_order(verify=True) is settles
+    assert solver.recog.update.call_count == (1 if settles else 7)
+    assert solver.order_reader.save.call_count == int(settles)
+    assert solver.tap.call_count == int(settles)
+
+
 def test_order_collection_stops_after_a_single_unconfirmed_click(trade):
     solver, state = trade
     state.scene = Scene.ORDER_LIST

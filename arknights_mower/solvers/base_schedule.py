@@ -24569,9 +24569,17 @@ class BaseSchedulerSolver(
         wait = 0
         order_scope = _ORDER_READY_SCOPE
         refresh_available = verify
-        # 等待订单完成
-        while self.find("order_ready", scope=order_scope) is None:
+        ready = False
+        while True:
+            if self.find("order_ready", scope=order_scope) is not None:
+                # 出单动画中首次命中后复核可能落空，仍用原等待次数取新帧。
+                ready = self.find("order_ready", scope=order_scope) is not None
+                if ready or not verify:
+                    break
             if wait > 6:
+                if not verify:
+                    ready = self.find("order_ready", scope=order_scope) is not None
+                    break
                 if not refresh_available or not self._refresh_run_order_at_zero(room):
                     break
                 refresh_available = False
@@ -24584,7 +24592,7 @@ class BaseSchedulerSolver(
             wait += 1
         not_take = not getattr(task, "run_order_collect_only", False)
         collected = False
-        while self.find("order_ready", scope=order_scope) is not None:
+        while ready:
             if not_take:
                 # 动画过渡防抖：若首帧已充分定格则直接放行，否则最多等待 2 次采样 (~0.3s)
                 scores = self.order_reader.get_buff_scores(self.recog.img)
@@ -24638,6 +24646,7 @@ class BaseSchedulerSolver(
                             break
                         self.sleep(self.performance_profile.poll_interval)
             collected = True
+            ready = self.find("order_ready", scope=order_scope) is not None
         logger.info(
             f"{label}：" + ("已收取订单" if collected else "未识别到可收取订单"),
             extra=log_extra,
