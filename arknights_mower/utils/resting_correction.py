@@ -262,7 +262,7 @@ def _can_move(op, room, plan, resting):
     return replacement not in PLACEHOLDERS | resting | {op.name}
 
 
-def reconsider_low_mood_replacements(op_data, fix_plan, is_busy):
+def reconsider_low_mood_replacements(op_data, fix_plan, is_busy, *, target_room=None):
     """已在岗合法替班真正用尽后，再按排班表顺序寻找下一候补。"""
     now = datetime.now()
     reserved = {
@@ -272,6 +272,8 @@ def reconsider_low_mood_replacements(op_data, fix_plan, is_busy):
         if name not in PLACEHOLDERS
     } | set(getattr(op_data, "reserved_product_replacements", ()))
     for room, slots in op_data.plan.items():
+        if target_room is not None and room != target_room:
+            continue
         if room.startswith("dorm") or room == "train":
             continue
         actual = op_data.get_current_room(room, True)

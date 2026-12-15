@@ -319,6 +319,42 @@ def test_initialization_blocks_replacement_deadline_creation(
     solver.enter_room.assert_not_called()
 
 
+def test_unavailable_replacement_keeps_observed_dorm_recipient(
+    replacement_solver, clock
+):
+    from arknights_mower.utils.dorm_recovery import recovery_roster
+    from arknights_mower.utils.operators import Operator
+
+    solver = replacement_solver
+    data = solver.op_data
+    data.runtime_conf = SimpleNamespace(test_mood_calculation=True)
+    room = "dormitory_1"
+    data.add(Operator("安赛尔", "", current_room=room, current_index=0))
+    names = data.get_current_room(room, True)
+    data.operators["歌蕾蒂娅"].dorm_recipient_roster = recovery_roster(
+        data, names, calculated_mood.known_operator_stages(data)
+    )
+    data.update_detail("赫默", 20, "meeting", 0, True)
+    data.update_detail("薇薇安娜", 0, "central", 0, True)
+    replacement_check.sync_replacement_checks(solver)
+    check = solver.tasks[0]
+    assert data.mood_model.single_targets == {"安赛尔": "歌蕾蒂娅"}
+    assert replacement_check.run_replacement_check(solver, check) is False
+    failure = check.execution_failure
+    assert data.mood_model.single_targets == {"安赛尔": "歌蕾蒂娅"}
+
+    clock.current += timedelta(seconds=7)
+    calculated_mood.sync_model(data)
+    replacement_check.sync_replacement_checks(solver)
+    solver._resume_failed_tasks()
+    assert check.execution_failure is failure
+    data.update_detail("赫默", 20, "", -1, True)
+    solver._resume_failed_tasks()
+    assert not getattr(check, "execution_failure", None)
+    assert replacement_check.run_replacement_check(solver, check) is True
+    assert solver.tasks[-1].plan == {"central": ["赫默"]}
+
+
 def test_real_model_due_read_calibrates_and_schedules_new_personal_deadline(
     dispatch_solver, clock
 ):
