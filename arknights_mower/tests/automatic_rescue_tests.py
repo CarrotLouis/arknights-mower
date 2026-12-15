@@ -2631,6 +2631,122 @@ def test_early_exit_rejects_shared_cover_required_by_two_resting_groups(solver):
     assert not solver._emergency_ready()
 
 
+def setup_startup_standby(solver, names):
+    setup_startup(solver)
+    config.conf.automatic_rescue_enable = True
+    data = solver.op_data
+    data.config.resting_standby = names
+    for name in names:
+        op = data.operators[name]
+        op.resting_priority = "standby"
+        op.mood = 0
+    return data
+
+
+@pytest.mark.parametrize("position", ["idle", "working", "dorm"])
+@pytest.mark.parametrize("full_dorm", [False, True])
+def test_startup_handoff_keeps_exhausted_standby_off_duty(solver, position, full_dorm):
+    name = PRIMARY[-1]
+    data = setup_startup_standby(solver, [name])
+    standby = data.operators[name]
+    if not full_dorm:
+        data.operators[PRIMARY[2]].mood = 24
+    solver.op_data = data.project_arrangements(
+        [
+            {
+                "dormitory_1": [
+                    "冰酿",
+                    "闪灵",
+                    *PRIMARY[:2],
+                    name if position == "dorm" else "Free",
+                ],
+                standby.room: [name if position == "working" else COVERS[-1]],
+            }
+        ]
+    )
+
+    solver._emergency_startup()
+
+    assert not solver._emergency_active()
+    handoff = next(t for t in solver.tasks if t.meta_data == "初始化正常轮休交接")
+    projected = solver.op_data.project_arrangements([handoff.plan])
+    assert projected.get_current_operator(standby.room, 0).name == COVERS[-1]
+    assert projected.operators[name].is_resting() is not full_dorm
+    assert not projected.operators[name].is_working()
+    for primary in PRIMARY[: 3 if full_dorm else 2]:
+        assert projected.operators[primary].is_resting()
+    assert solver.op_data.operators[name].is_resting() is (position == "dorm")
+    solver.enter_room.assert_not_called()
+
+
+@pytest.mark.parametrize("shared_cover", [False, True])
+def test_startup_standby_never_takes_required_cover_or_triggers_rescue(
+    solver, shared_cover
+):
+    data = setup_startup_standby(solver, PRIMARY[2:])
+    owner = data.operators[PRIMARY[2]]
+    other = data.operators[PRIMARY[3]]
+    first = COVERS[0] if shared_cover else COVERS[2]
+    owner.replacement = data.plan[owner.room][0].replacement = [first, "夜刀"]
+    other.replacement = data.plan[other.room][0].replacement = [first, COVERS[3]]
+    solver.op_data = data.project_arrangements(
+        [{"dormitory_1": ["冰酿", "闪灵", *PRIMARY[:2], "Free"]}]
+    )
+
+    solver._emergency_startup()
+
+    assert not solver._emergency_active()
+    handoff = next(t for t in solver.tasks if t.meta_data == "初始化正常轮休交接")
+    assert handoff.plan["room_1_1"] == [COVERS[0]]
+    assert handoff.plan[owner.room] == [owner.name if shared_cover else COVERS[2]]
+    assert handoff.plan[other.room] == [COVERS[3]]
+    assert all(name in handoff.plan["dormitory_1"] for name in PRIMARY[:2])
+    assert len(set(handoff.plan["dormitory_1"]) & set(PRIMARY[2:])) == 1
+
+
+@pytest.mark.parametrize("mood", [None, 8, 24])
+def test_startup_standby_requires_evidence_of_exhaustion(solver, mood):
+    name = PRIMARY[-1]
+    data = setup_startup_standby(solver, [name])
+    op = data.operators[name]
+    op.mood = mood or 0
+    if mood is None:
+        op.time_stamp = None
+    solver.op_data = data.project_arrangements(
+        [{"dormitory_1": ["冰酿", "闪灵", *PRIMARY[:2], "Free"], op.room: [COVERS[-1]]}]
+    )
+
+    solver._emergency_startup()
+
+    handoff = next(t for t in solver.tasks if t.meta_data == "初始化正常轮休交接")
+    assert handoff.plan[op.room] == [name]
+
+
+@pytest.mark.parametrize("calculated, expected", [(0.1, COVERS[-1]), (24, PRIMARY[-1])])
+def test_startup_standby_checks_recovery_after_measured_zero(
+    solver, monkeypatch, calculated, expected
+):
+    name = PRIMARY[-1]
+    data = setup_startup_standby(solver, [name])
+    op = data.operators[name]
+    solver.op_data = data.project_arrangements(
+        [{"dormitory_1": ["冰酿", "闪灵", *PRIMARY[:2], name], op.room: [COVERS[-1]]}]
+    )
+    observe = emergency.dorm_candidate_mood
+    monkeypatch.setattr(
+        emergency,
+        "dorm_candidate_mood",
+        lambda data, candidate, *args: (
+            calculated if candidate == name else observe(data, candidate, *args)
+        ),
+    )
+
+    solver._emergency_startup()
+
+    handoff = next(t for t in solver.tasks if t.meta_data == "初始化正常轮休交接")
+    assert handoff.plan[op.room] == [expected]
+
+
 def test_unknown_normal_primary_does_not_establish_startup_handoff_failure(solver):
     setup_startup(solver)
     config.conf.automatic_rescue_enable = True

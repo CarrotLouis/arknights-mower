@@ -483,6 +483,50 @@ class EmergencyRecoveryMixin:
         self._reconcile_initial_staffing()
         self._emergency_save()
 
+    def _keep_startup_standby(self, observed, plan):
+        """在已通过交接检查的副本上，为心情耗尽、可待命的无组主班安排替班。"""
+        replacements = []
+        resting = {}
+        admissions = {}
+        for name in primary_names(observed):
+            op = observed.operators[name]
+            if (
+                not observed._can_standby(op)
+                or op.group
+                or op.multi_group
+                or op.room not in plan
+                or plan[op.room][op.index] != name
+                or (
+                    op.is_working()
+                    and (op.current_room, op.current_index) != (op.room, op.index)
+                )
+            ):
+                continue
+            mood = dorm_candidate_mood(observed, name)
+            if mood is None or mood >= self.emergency_state["targets"][name]:
+                continue
+            # 入宿后推算心情可能已略高于下限，保留尚未恢复的实测耗尽者。
+            if mood > op.lower_limit and not (
+                op.is_resting()
+                and op.time_stamp is not None
+                and not op.mood_is_prediction
+                and 0 <= op.mood <= op.lower_limit
+            ):
+                continue
+            self.get_resting_plan(
+                [name],
+                replacements,
+                resting,
+                self.op_data.active_high_resting_count(),
+                dorm_admissions=admissions,
+            )
+        for room, row in resting.items():
+            for index, cover in enumerate(row):
+                if cover != "Current":
+                    plan[room][index] = cover
+        for (room, index), name in admissions.items():
+            plan[room][index] = name
+
     def _emergency_admit(self):
         """用初始化观测预演普通轮休，在普通驻员纠错前完成救急判断。"""
         if not config.conf.automatic_rescue_enable:
@@ -561,6 +605,11 @@ class EmergencyRecoveryMixin:
             projection = native_opportunity(trial, required, now, current_only=True)
         if projection.opportunity is not None:
             if normal_handoff:
+                # 待命不影响救急准入，也不能占用必需组员的替班和床位。
+                trial.tasks = copy.deepcopy(self.tasks)
+                trial.task = None
+                trial._emergency_handoff = True
+                trial._keep_startup_standby(data, normal_handoff)
                 self.tasks[:] = [
                     task
                     for task in self.tasks
