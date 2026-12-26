@@ -737,7 +737,24 @@ def _advance_mood_limit_releases(
                 minutes = _ordinary_task_minutes(task, execution_time)
             blocker_start = max(now, task.time)
             end = blocker_start + timedelta(minutes=minutes)
-            if start <= end and max(now, start) + duration >= blocker_start:
+            overlaps = start <= end
+            if (
+                not overlaps
+                and task.time <= now
+                and getattr(task, "product_switch_budget_seconds", 0)
+                and (
+                    task.type == TaskTypes.SWITCH_PRODUCT
+                    or getattr(task, "pending_product_targets", None)
+                )
+                and config.conf.product_switching.enable
+            ):
+                # 整批切产物已核过操作耗时，离宿让行也要计入切换、换人和保护余量。
+                limit = copy.copy(release)
+                limit.time = start
+                overlaps = not _fits_before_priority(
+                    task, now, estimate_task_duration(task, op_data=op_data), limit
+                )
+            if overlaps and max(now, start) + duration >= blocker_start:
                 start = min(start, blocker_start - duration - timedelta(seconds=1))
         if start < release.time:
             logger.info(

@@ -168,6 +168,106 @@ def test_runtime_rechecks_after_survey_before_any_acceleration(batch, dispatch):
     assert [task.time for task in tasks] == original
 
 
+def strict_release(ui, seconds):
+    return ui.scheduling.SchedulerTask(
+        time=ui.clock.now() + timedelta(seconds=seconds),
+        task_type=ui.scheduling.TaskTypes.RELEASE_DORM,
+        task_plan={"dormitory_1": ["Current", "Current", "Free", "Current", "Current"]},
+        meta_data="令",
+        strict_mood_limit=True,
+        mood_limit=12,
+    )
+
+
+def test_product_shift_yields_to_mood_limit_without_repeated_dispatch(batch):
+    ui = batch
+    solver = ui.solver
+    plan = {
+        "central": ["令"],
+        "dormitory_1": ["Current", "Current", "温蒂", "Current", "Current"],
+    }
+    shift = ui.scheduling.SchedulerTask(
+        task_type=ui.scheduling.TaskTypes.RE_ORDER, task_plan=plan.copy()
+    )
+    release = strict_release(ui, 450)
+    original, deadline = shift.time, release.time
+    solver.task = shift
+    solver.tasks = [shift, release]
+    products = {"room_3_1": "gold", "room_3_3": "gold"}
+    targets = dict.fromkeys(products, "exp3")
+    rooms = {room: [SimpleNamespace(facility="制造站")] for room in products}
+    solver.op_data = SimpleNamespace(
+        operators={}, plan={}, run_order_rooms={}, products=products, facility_states={}
+    )
+    solver._products_after_arrangement = MagicMock(
+        side_effect=[(products, rooms), (targets, rooms)]
+    )
+    solver._prepare_group_shift = MagicMock()
+    solver._prepare_shift_cycle = MagicMock()
+    solver.find = MagicMock(return_value=(1, 1))
+    solver.skip = MagicMock()
+    solver.refresh_connecting = False
+    solver._survey_manufacture_switch = MagicMock()
+    solver.infra_main()
+    solver._survey_manufacture_switch.assert_not_called()
+    assert shift.retains_execution
+    for _ in range(2):
+        assert solver.tasks[0] is release
+        assert release.time <= ui.clock.now()
+        assert release.mood_limit_deadline == deadline
+        assert solver.tasks[1] is shift
+        assert shift.time == original and shift.plan == plan
+        assert shift.pending_product_targets == targets
+        solver._protect_priority_tasks()
+    solver.tasks.remove(release)
+    solver._protect_priority_tasks()
+    assert solver.tasks[0] is shift and shift.time == original
+
+
+def test_observed_product_wait_yields_to_mood_limit_before_acceleration(batch):
+    ui = batch
+    tasks = switches(ui, 1)
+    release = strict_release(ui, 360)
+    ui.solver.tasks.append(release)
+    original, deadline = tasks[0].time, release.time
+    events = observe(ui, {"room_1_2": (120, 0.5)})
+    ui.solver.op_data = SimpleNamespace(operators={}, run_order_rooms={})
+    ui.solver.find = MagicMock(return_value=(1, 1))
+    ui.solver.skip = MagicMock()
+    ui.solver.refresh_connecting = False
+    ui.solver.infra_main()
+    assert events == [("survey", "room_1_2")]
+    assert ui.solver.tasks[0] is release
+    assert release.time <= ui.clock.now()
+    assert release.mood_limit_deadline == deadline
+    assert ui.solver.tasks[1] is tasks[0] and tasks[0].time == original
+
+
+@pytest.mark.parametrize(
+    "dorm, margin, advance",
+    [(False, 14, True), (False, 15, False), (True, 60, True), (True, 61, False)],
+)
+def test_mood_limit_uses_product_admission_margin(batch, dorm, margin, advance):
+    ui = batch
+    if dorm:
+        task = ui.scheduling.SchedulerTask(
+            task_type=ui.scheduling.TaskTypes.RE_ORDER,
+            task_plan={"central": ["令"], "dormitory_1": ["Current"] * 5},
+        )
+        task.pending_product_targets = {"room_1_2": "gold"}
+        ui.solver.tasks.append(task)
+    else:
+        task = switches(ui, 1)[0]
+    task.product_switch_budget_seconds = 300
+    duration = ui.scheduling.estimate_task_duration(task)
+    release = strict_release(ui, duration.total_seconds() + margin + 90)
+    ui.solver.tasks.append(release)
+    ui.scheduling.protect_priority_tasks(ui.solver.tasks, time_now=ui.clock.now())
+    assert (ui.solver.tasks[0] is release) is advance
+    assert (release.time <= ui.clock.now()) is advance
+    assert task.time == ui.clock.now()
+
+
 def test_known_shift_product_budget_is_added_to_staffing(batch):
     ui = batch
     task = ui.scheduling.SchedulerTask(
