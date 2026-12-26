@@ -25468,17 +25468,18 @@ class BaseSchedulerSolver(
             )
             self.sleep(min(poll_interval, remaining))
 
-    def _refresh_run_order_at_zero(self, room):
+    def _refresh_run_order_near_zero(self, room):
         gray = self.recog.gray
         height, width = gray.shape[:2]
         try:
             countdown = self.digit_reader.get_time(gray, height, width)
         except (IndexError, cv2.error):
             return False
-        if countdown != "00:00:00":
+        # 订单页可能停在最后一秒，重新打开后仍须复核可交付标记。
+        if countdown not in ("00:00:00", "00:00:01"):
             return False
 
-        logger.info("%s 跑单倒计时已归零，重新打开订单页确认出单", room)
+        logger.info("%s 跑单倒计时显示 %s，重新打开订单页确认出单", room, countdown)
         deadline = monotonic() + 2 * self.performance_profile.transition_timeout
         deadline = self._reach_run_order_trade_page(
             room, order_list=False, deadline=deadline
@@ -25542,7 +25543,7 @@ class BaseSchedulerSolver(
             if ready:
                 break
             if wait >= 7:
-                if not refresh_available or not self._refresh_run_order_at_zero(room):
+                if not refresh_available or not self._refresh_run_order_near_zero(room):
                     break
                 refresh_available = False
                 wait = 0
