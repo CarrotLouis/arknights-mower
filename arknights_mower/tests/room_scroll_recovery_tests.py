@@ -449,6 +449,98 @@ def test_full_dorm_resident_accepts_blank_timer_with_jpeg_noise(
     s.read_operator_time.assert_not_called()
 
 
+@pytest.fixture
+def full_width_cards():
+    from pathlib import Path
+
+    from PIL import Image
+
+    # 同一张床的连续两帧：蓝毒 23/24、还剩一秒，随后 24/24、倒计时消失。
+    path = (
+        Path(__file__).parent
+        / "fixtures/selection/blue_poison_full_countdown_20261125.png"
+    )
+    with Image.open(path) as source:
+        return np.asarray(source).reshape(2, 86, 310)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "shifted",
+        "short",
+        "timer",
+        "last_second",
+        "no_status",
+        "bar_only",
+        "other_task",
+        "other_agent",
+    ],
+)
+def test_only_shifted_full_fiammetta_skips_recovery_timer(
+    five_slot_room, full_width_cards, case
+):
+    room = "dormitory_1"
+    s, _, _, names, _ = five_slot_room(False, empty=(0, 1, 3, 4))
+    s.detect_room.return_value = room
+    s._execution_group_transitions = lambda: {}
+    s._reconcile_room_observation = Mock()
+    s.op_data.plan[room] = [SimpleNamespace(agent="Free")] * 5
+    s.op_data.all_dorms.return_value = []
+    s.op_data.get_dorm_by_name.return_value = (None, None)
+    if case != "other_agent":
+        op = s.op_data.operators.pop(names[2])
+        names[2] = "菲亚梅塔"
+        s.op_data.operators[names[2]] = op
+    if case != "other_task":
+        target = names[2] if case == "other_agent" else "歌蕾蒂娅"
+        s.task = SimpleNamespace(
+            type=base_schedule.TaskTypes.FIAMMETTA,
+            meta_data=target,
+            plan={room: [target, "菲亚梅塔"]},
+        )
+    s.read_accurate_mood = BaseSchedulerSolver.read_accurate_mood.__get__(s)
+    # 卡片右移 4 像素，固定取样区只剩 306 像素。计时栏与心情条须取自同一帧。
+    gray = s.recog.gray
+    panel = 0 if case == "bar_only" else 4
+    gray[637, 1232 + panel : 1289 + panel] = 230
+    gray[637:725, 1473:1784] = 137
+    gray[637, 1473] = gray[637, 1784] = 49
+    gray[637:723, 1474:1784] = full_width_cards[int(case != "last_second")]
+    if case == "no_status":
+        gray[688:725, 1473:1562] = 137
+    if case == "short":
+        gray[637, 1783] = 0
+    if case == "timer":
+        gray[688:723, 1654:1784] = full_width_cards[0, 51:, 180:]
+    read = s.read_screen.side_effect
+    clock = "00:00:01" if case == "last_second" else "25"
+    s.read_screen.side_effect = lambda img, *, type, cord=None: (
+        clock if type == "time" else read(img, type=type, cord=cord)
+    )
+    s.read_time = Mock(return_value=None)
+
+    if case == "last_second":
+        stamp = s.recog.capture_started_at
+        row = s.get_agent_from_room(room, [2], read_dorm_evidence=True)[2]
+        assert row["mood"] < 24
+        assert row["recovery_seconds"] == 1
+        assert row["time"] == stamp + timedelta(seconds=1)
+        return
+
+    if case != "shifted":
+        with pytest.raises(RecognizeError, match="第 3 槽位恢复倒计时未核实"):
+            s.get_agent_from_room(room, [2], read_dorm_evidence=True)
+        s.read_time.assert_called_once()
+        return
+
+    row = s.get_agent_from_room(room, [2], read_dorm_evidence=True)[2]
+    assert row["agent"] == "菲亚梅塔"
+    assert row["mood"] == row["measured_mood"] == 24
+    assert row.get("recovery_seconds") is None
+    s.read_time.assert_not_called()
+
+
 @pytest.mark.parametrize("readable", [True, False])
 def test_full_width_with_visible_timer_is_not_recorded_as_a_full_departure(
     five_slot_room, readable
@@ -488,12 +580,8 @@ def test_full_width_with_visible_timer_is_not_recorded_as_a_full_departure(
 @pytest.mark.parametrize("cold", [False, True])
 @pytest.mark.parametrize("finished", [False, True])
 def test_last_second_of_full_width_bar_preserves_sample_and_bed_deadline(
-    five_slot_room, enabled, evidence, cold, finished
+    five_slot_room, full_width_cards, enabled, evidence, cold, finished
 ):
-    from pathlib import Path
-
-    from PIL import Image
-
     from arknights_mower.utils.operators import Dormitory, Operators
 
     room = "dormitory_3"
@@ -530,13 +618,7 @@ def test_last_second_of_full_width_bar_preserves_sample_and_bed_deadline(
     s.op_data.refresh_dorm_time.side_effect = lambda *args: Operators.refresh_dorm_time(
         s.op_data, *args
     )
-    # 同一张床的连续两帧：蓝毒 23/24、还剩一秒，随后 24/24、倒计时消失。
-    path = (
-        Path(__file__).parent
-        / "fixtures/selection/blue_poison_full_countdown_20261125.png"
-    )
-    with Image.open(path) as source:
-        cards = np.asarray(source).reshape(2, 86, 310)
+    cards = full_width_cards
     s.recog.img[219:305, 1470:1780] = cards[int(finished), :, :, None]
     s.read_accurate_mood = BaseSchedulerSolver.read_accurate_mood.__get__(s)
     read = s.read_screen.side_effect

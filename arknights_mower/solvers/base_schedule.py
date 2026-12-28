@@ -1430,6 +1430,43 @@ class BaseSchedulerSolver(
             cv2.matchTemplate(status, template, cv2.TM_CCOEFF_NORMED).max() >= threshold
         )
 
+    @staticmethod
+    def _shifted_fiammetta_is_full(gray, top, mood_y, timer_y):
+        """宿舍面板尚未归位时，在同一张卡片上核实菲亚梅塔的满心情。"""
+        if (
+            gray.ndim != 2
+            or gray.shape[1] != 1920
+            or not 0 <= top < mood_y < timer_y <= gray.shape[0] - 35
+            or timer_y == 898
+        ):
+            return False
+
+        # 心情条起点和左侧槽位边框必须同时右移，不能把心情条末尾的缺口算进满格。
+        line = gray[mood_y]
+        starts = np.flatnonzero(line[1470:1479] > 200)
+        if not starts.size or not starts[0]:
+            return False
+        dx = int(starts[0])
+        if not (
+            line[1231 + dx] < 180
+            and line[1232 + dx : 1288 + dx].min() > 190
+            and line[1289 + dx] < 95
+            and line[1469 + dx] < 130
+            and line[1470 + dx : 1780 + dx].min() > 200
+            and line[1780 + dx] < 130
+        ):
+            return False
+
+        clock = gray[timer_y : timer_y + 35, 1650 + dx : 1780 + dx]
+        if not resident_timer_is_blank(clock, timer_y):
+            return False
+        # 进驻卡片的“空闲中”与训练室字号不同，按卡片上的字宽匹配。
+        idle = cv2.resize(
+            loadres("training_idle", gray=True), (89, 36), interpolation=cv2.INTER_AREA
+        )
+        status = gray[top + 135 : top + 172, 1469 + dx : 1558 + dx]
+        return bool(cv2.matchTemplate(status, idle, cv2.TM_CCOEFF_NORMED).max() >= 0.90)
+
     def read_operator_time(self, room, index, cord):
         """从采集时刻计算倒计时终点。宿舍读时失败时保留待核实的恢复期限。"""
         remaining = self.read_time(cord, None)
@@ -22402,6 +22439,16 @@ class BaseSchedulerSolver(
                                 unconfirmed_full_mood = not resident_timer_is_blank(
                                     clock, time_p[i][0][1]
                                 )
+                            elif (
+                                refresh_fia
+                                and self.task is not None
+                                and self.task.type == TaskTypes.FIAMMETTA
+                                and measured >= 23
+                                and self._shifted_fiammetta_is_full(
+                                    gray, slot_y[i][0], mood_p[i][0][1], time_p[i][0][1]
+                                )
+                            ):
+                                data["measured_mood"] = measured = 24
                             if (evidence and measured < 24) or (
                                 unconfirmed_full_mood
                                 and (evidence or i in read_time_index)
