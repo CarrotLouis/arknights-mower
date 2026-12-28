@@ -29387,6 +29387,32 @@ class BaseSchedulerSolver(
             else None
         )
         release_idle_memory = remaining_time > _LONG_IDLE_SECONDS
+        update_save_failed = False
+
+        def stop_for_update():
+            nonlocal update_save_failed
+            if not config.software_update_shutdown_requested():
+                update_save_failed = False
+                return
+            if config.stop_mower.is_set():
+                raise MowerExit
+            if update_save_failed:
+                return
+            # 启动器等待工作线程退出，届时调度器已释放，无法再保存当前队列。
+            try:
+                if not save_current_state():
+                    raise RuntimeError("未能保存当前调度状态")
+            except MowerExit:
+                raise
+            except Exception:
+                # 保留原定唤醒时间，同一次请求不在每秒的休眠检查中重复写库。
+                update_save_failed = True
+                logger.exception("自动更新前保存运行缓存失败，继续原排班")
+                return
+            if config.software_update_shutdown_requested():
+                config.stop_mower.set()
+                raise MowerExit
+
         self.sleeping = True
         try:
             end_time = datetime.now() + timedelta(seconds=remaining_time)
@@ -29400,9 +29426,7 @@ class BaseSchedulerSolver(
                     end_time = next_task_time
                     next_task_time = None
                     continue
-                if config.software_update_shutdown_requested():
-                    config.stop_mower.set()
-                    raise MowerExit
+                stop_for_update()
                 if cancelled is not None and cancelled():
                     break
                 if round_end:
@@ -29416,8 +29440,7 @@ class BaseSchedulerSolver(
                     rapidocr.release_idle_local_model()
                     release_idle_memory = False
                 csleep(min(1, (end_time - datetime.now()).total_seconds()))
-            if config.software_update_shutdown_requested():
-                config.stop_mower.set()
+            stop_for_update()
             if config.stop_mower.is_set():
                 raise MowerExit
             if round_end:

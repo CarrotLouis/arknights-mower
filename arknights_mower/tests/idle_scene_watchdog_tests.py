@@ -228,7 +228,7 @@ def test_disabling_long_tasks_during_rest_skips_old_opening(
 
 @pytest.mark.parametrize("request_at", [0, 1, 3])
 def test_automatic_update_stops_at_idle_without_waking_or_losing_tasks(
-    production_idle_scheduler, monkeypatch, tmp_path, request_at
+    production_idle_scheduler, monkeypatch, tmp_path, income_db, request_at
 ):
     from arknights_mower.utils import update_runtime as runtime
 
@@ -241,6 +241,22 @@ def test_automatic_update_stops_at_idle_without_waking_or_losing_tasks(
         registration.automatic_shutdown_requested,
     )
     started = clock.now()
+    monkeypatch.setattr(main, "base_scheduler", solver)
+    solver._state_restore_complete = True
+    solver.op_data.all_dorms = lambda: []
+    solver.op_data.party_time = None
+    solver.op_data.backup_plans = []
+    solver.daily_visit_friend = solver.daily_report = started.date()
+    solver.daily_skland = solver.daily_mail = started.date()
+    order = SchedulerTask(
+        started + timedelta(minutes=18),
+        task_plan={"room_3_1": ["但书"]},
+        task_type=TaskTypes.RUN_ORDER,
+        meta_data="room_3_1",
+    )
+    solver.tasks.insert(1, order)
+    assert record.save_current_state()
+    order.time -= timedelta(minutes=8)
     tasks = list(solver.tasks)
     times = [task.time for task in tasks]
     wake = MagicMock()
@@ -262,6 +278,78 @@ def test_automatic_update_stops_at_idle_without_waking_or_losing_tasks(
     assert solver.tasks == tasks
     assert [task.time for task in solver.tasks] == times
     wake.assert_not_called()
+    # 启动器等工作线程退出后才停止实例，此时只能从数据库恢复预约。
+    monkeypatch.setattr(main, "base_scheduler", None)
+    saved = scheduler_task.replan_update_tasks(record.load_state(strict=True))
+    orders = [task for task in saved["tasks"] if task.type == TaskTypes.RUN_ORDER]
+    assert [(task.meta_data, task.time) for task in orders] == [
+        ("room_3_1", order.time)
+    ]
+
+
+@pytest.mark.parametrize("failure", [False, OSError("写入失败")])
+def test_failed_update_save_keeps_wakeup_and_allows_new_request(
+    production_idle_scheduler, monkeypatch, failure
+):
+    solver, clock = production_idle_scheduler.solver, production_idle_scheduler.clock
+    started = clock.now()
+    tasks = list(solver.tasks)
+    requested = Event()
+    requested.set()
+    save = MagicMock(side_effect=[failure, True])
+    monkeypatch.setattr(config, "software_update_shutdown_requested", requested.is_set)
+    monkeypatch.setattr(base, "save_current_state", save)
+    solver._idle_sleep(3)
+    save.assert_called_once_with()
+    assert clock.now() == started + timedelta(seconds=3)
+    assert not config.stop_mower.is_set()
+    assert not solver.sleeping
+    assert solver.tasks == tasks
+
+    requested.clear()
+
+    def advance(seconds):
+        clock.current += timedelta(seconds=seconds)
+        requested.set()
+
+    monkeypatch.setattr(base, "csleep", advance)
+    with pytest.raises(MowerExit):
+        solver._idle_sleep(3)
+    assert save.call_count == 2
+    assert config.stop_mower.is_set()
+    assert clock.now() == started + timedelta(seconds=4)
+
+
+def test_cancelled_update_during_save_does_not_stop_worker(
+    production_idle_scheduler, monkeypatch
+):
+    solver, clock = production_idle_scheduler.solver, production_idle_scheduler.clock
+    started = clock.now()
+    requested = Event()
+    requested.set()
+
+    def save():
+        requested.clear()
+        return True
+
+    monkeypatch.setattr(config, "software_update_shutdown_requested", requested.is_set)
+    monkeypatch.setattr(base, "save_current_state", save)
+    solver._idle_sleep(3)
+    assert not requested.is_set()
+    assert not config.stop_mower.is_set()
+    assert clock.now() == started + timedelta(seconds=3)
+
+
+def test_manual_stop_during_idle_keeps_its_own_checkpoint(
+    production_idle_scheduler, monkeypatch
+):
+    save = MagicMock()
+    monkeypatch.setattr(base, "save_current_state", save)
+    monkeypatch.setattr(config, "software_update_shutdown_requested", lambda: True)
+    config.stop_mower.set()
+    with pytest.raises(MowerExit):
+        production_idle_scheduler.solver._idle_sleep(0)
+    save.assert_not_called()
 
 
 @pytest.mark.parametrize("stop_succeeds", [True, False])
